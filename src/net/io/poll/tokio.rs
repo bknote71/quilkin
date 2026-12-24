@@ -299,6 +299,7 @@ pub fn spawn_session(
     raw_socket: socket2::Socket,
     port: u16,
     pending_sends: crate::net::PacketQueue,
+    downstream: crate::net::PacketQueueSender,
     mut filters: crate::config::filter::CachedFilterChain,
 ) -> Result<(), crate::net::error::PipelineError> {
     let (pqs, pqr) = pending_sends;
@@ -416,7 +417,7 @@ pub fn spawn_session(
                                 let mut buf = buf;
                                 buf.truncate(size);
                                 let filters = filters.load();
-                                pool.process_received_upstream_packet(buf, recv_addr, port, &mut last_received_at, filters);
+                                pool.process_received_upstream_packet(buf, recv_addr, port, &downstream, &mut last_received_at, filters);
                             },
                         }
                     }

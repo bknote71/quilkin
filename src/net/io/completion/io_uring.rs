@@ -233,6 +233,7 @@ pub enum PacketProcessorCtx {
     SessionPool {
         pool: Arc<SessionPool>,
         port: u16,
+        downstream: crate::net::PacketQueueSender,
     },
 }
 
@@ -268,13 +269,18 @@ fn process_packet(
 
             ds_packet.process(*worker_id, config, sessions);
         }
-        PacketProcessorCtx::SessionPool { pool, port, .. } => {
+        PacketProcessorCtx::SessionPool {
+            pool,
+            port,
+            downstream,
+        } => {
             let mut last_received_at = None;
 
             pool.process_received_upstream_packet(
                 packet.buffer,
                 packet.source,
                 *port,
+                downstream,
                 &mut last_received_at,
                 filters,
             );
@@ -776,6 +782,7 @@ pub fn spawn_session(
     raw_socket: socket2::Socket,
     port: u16,
     pending_sends: crate::net::PacketQueue,
+    downstream: crate::net::PacketQueueSender,
     filter_chain: CachedFilterChain,
 ) -> Result<(), PipelineError> {
     let id = SESSION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -798,7 +805,11 @@ pub fn spawn_session(
 
     io_loop.spawn_io_loop(
         format!("session-{id}"),
-        PacketProcessorCtx::SessionPool { pool, port },
+        PacketProcessorCtx::SessionPool {
+            pool,
+            port,
+            downstream,
+        },
         (pqs, event_fd),
         filter_chain,
     )

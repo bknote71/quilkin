@@ -172,10 +172,20 @@ impl SessionPool {
             .port();
 
         let (pending_sends, srecv) = crate::net::queue(15, self.backend)?;
+        // Pin each upstream socket to one downstream worker so bursts coalesce
+        // and packets for a session stay ordered.
+        let downstream = {
+            let index = self
+                .downstream_index
+                .fetch_add(1, atomic::Ordering::Relaxed)
+                % self.downstream_sends.len();
+            self.downstream_sends[index].clone()
+        };
         self.clone().spawn_session(
             raw_socket,
             port,
             (pending_sends.clone(), srecv),
+            downstream,
             self.cached_filter_chain.clone(),
         )?;
 
@@ -191,6 +201,7 @@ impl SessionPool {
         packet: impl PacketMut,
         mut recv_addr: SocketAddr,
         port: u16,
+        downstream: &PacketQueueSender,
         last_received_at: &mut Option<UtcTimestamp>,
         filters: &crate::filters::FilterChain,
     ) {
@@ -242,14 +253,7 @@ impl SessionPool {
 
         match result {
             Ok(packet) => {
-                let index = self
-                    .downstream_index
-                    .fetch_add(1, atomic::Ordering::Relaxed)
-                    % self.downstream_sends.len();
-                // SAFETY: we've ensured it's within bounds via the %
-                unsafe {
-                    self.downstream_sends.get_unchecked(index).push(packet);
-                }
+                downstream.push(packet);
             }
             Err((asn_info, cluster, error)) => {
                 error.log();
@@ -492,6 +496,7 @@ impl SessionPool {
         raw_socket: socket2::Socket,
         port: u16,
         pending_sends: crate::net::PacketQueue,
+        downstream: PacketQueueSender,
         filters: crate::config::filter::CachedFilterChain,
     ) -> Result<(), super::PipelineError> {
         use crate::net::io::UdpBackend;
@@ -502,6 +507,7 @@ impl SessionPool {
                 raw_socket,
                 port,
                 pending_sends,
+                downstream,
                 filters,
             ),
             _ => crate::net::io::poll::tokio::spawn_session(
@@ -509,6 +515,7 @@ impl SessionPool {
                 raw_socket,
                 port,
                 pending_sends,
+                downstream,
                 filters,
             ),
         }
@@ -1125,5 +1132,74 @@ mod tests {
         let pending = pending.swap(Vec::new());
 
         assert_eq!(msg, &*pending[0].data);
+    }
+
+    #[tokio::test]
+    async fn upstream_socket_is_pinned_to_one_downstream_queue() {
+        let backend = crate::net::io::UdpBackend::Poll;
+        let (q0, _r0) = crate::net::queue(16, backend).unwrap();
+        let (q1, _r1) = crate::net::queue(16, backend).unwrap();
+        let fake = crate::config::filter::FilterChainConfig::default();
+        let pool = SessionPool::new(
+            vec![q0.clone(), q1.clone()],
+            fake.cached(),
+            None,
+            usize::MAX,
+            backend,
+            64,
+        );
+
+        let upstream = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let dest = upstream.local_addr().unwrap();
+
+        let c0: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, 40000).into();
+        let c1: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, 40001).into();
+
+        // Two sessions to the same destination allocate two distinct upstream sockets,
+        // which should be assigned round-robin to q0 and q1 respectively.
+        pool.send(
+            SessionKey::from((c0, dest)),
+            bytes::Bytes::from_static(b"hi0"),
+            None,
+        )
+        .unwrap();
+        let mut buf = [0u8; 16];
+        let (_, s0_addr) =
+            tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+
+        pool.send(
+            SessionKey::from((c1, dest)),
+            bytes::Bytes::from_static(b"hi1"),
+            None,
+        )
+        .unwrap();
+        let (_, s1_addr) =
+            tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_ne!(s0_addr, s1_addr);
+
+        for i in 0u8..4 {
+            upstream.send_to(&[i], s0_addr).await.unwrap();
+            upstream.send_to(&[10 + i], s1_addr).await.unwrap();
+        }
+
+        let mut got0 = Vec::new();
+        let mut got1 = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while (got0.len() < 4 || got1.len() < 4) && tokio::time::Instant::now() < deadline {
+            got0.extend(q0.swap(Vec::new()).into_iter().map(|p| p.data[0]));
+            got1.extend(q1.swap(Vec::new()).into_iter().map(|p| p.data[0]));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert_eq!(got0, vec![0, 1, 2, 3]);
+        assert_eq!(got1, vec![10, 11, 12, 13]);
     }
 }
