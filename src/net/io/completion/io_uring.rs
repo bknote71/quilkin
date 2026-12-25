@@ -179,12 +179,12 @@ enum Recv<'rb> {
 /// The struct is expected to be pinned at a location in memory in a slab, as we
 /// give pointers to the internal data in the struct that need to be stable and
 /// valid until the send is complete
-struct ZcSend {
+struct PendingSend {
     addr: [u8; std::mem::size_of::<libc::sockaddr_in6>()],
     inner: SendPacket,
 }
 
-impl ZcSend {
+impl PendingSend {
     #[inline]
     fn new(inner: SendPacket) -> Self {
         Self {
@@ -285,7 +285,7 @@ fn process_packet(
 // io-uring keeps many things private which is incredibly tedious
 const IORING_OP_RECVMSG: u8 = 10;
 const IORING_OP_READ: u8 = 22;
-const IORING_OP_SEND_ZC: u8 = 47;
+const IORING_OP_SEND: u8 = io_uring::opcode::Send::CODE;
 
 mod flags {
     pub type Enum = u32;
@@ -300,10 +300,6 @@ mod flags {
     ///
     /// This is used for requests that can generate multiple completions, such as multi-shot requests, receive, or accept.
     pub const IORING_CQE_F_MORE: Enum = 1 << 1;
-    /// Set for notification CQEs.
-    ///
-    /// Can be used to distinct them from sends.
-    pub const IORING_CQE_F_NOTIF: Enum = 1 << 3;
 }
 
 struct LoopCtx<'uring> {
@@ -311,7 +307,7 @@ struct LoopCtx<'uring> {
     backlog: std::collections::VecDeque<Entry>,
     socket_fd: Fd,
     /// Packets currently queued for sending
-    queued_sends: slab::Slab<ZcSend>,
+    queued_sends: slab::Slab<PendingSend>,
     /// The msghdr for receives, for multishot this is only used for the `namelen`
     /// and `controllen` fields, as the kernel will prepend the details for the
     /// individual recvmsg into the buffer itself, followed by the actual payload
@@ -414,19 +410,19 @@ impl<'uring> LoopCtx<'uring> {
         let entry = {
             let entry = self.queued_sends.vacant_entry();
             let key = entry.key();
-            let zs = entry.insert(ZcSend::new(packet));
-            let addr_len = zs.set_destination();
+            let send = entry.insert(PendingSend::new(packet));
+            let addr_len = send.set_destination();
 
             assert!(key < 0xff00000000000000);
 
-            let token = (IORING_OP_SEND_ZC as u64) << 56 | key as u64;
+            let token = (IORING_OP_SEND as u64) << 56 | key as u64;
 
-            io_uring::opcode::SendZc::new(
+            io_uring::opcode::Send::new(
                 self.socket_fd,
-                zs.inner.data.as_ptr(),
-                zs.inner.data.len() as _,
+                send.inner.data.as_ptr(),
+                send.inner.data.len() as _,
             )
-            .dest_addr(zs.addr.as_ptr().cast())
+            .dest_addr(send.addr.as_ptr().cast())
             .dest_addr_len(addr_len)
             .build()
             .user_data(token)
@@ -437,12 +433,7 @@ impl<'uring> LoopCtx<'uring> {
 
     #[inline]
     fn pop_send(&mut self, key: usize) -> Option<SendPacket> {
-        self.queued_sends.try_remove(key).map(|zs| zs.inner)
-    }
-
-    #[inline]
-    fn get_send(&self, key: usize) -> Option<&SendPacket> {
-        self.queued_sends.get(key).map(|zs| &zs.inner)
+        self.queued_sends.try_remove(key).map(|s| s.inner)
     }
 
     /// For now we have a backlog, but this would basically mean that we are receiving
@@ -515,6 +506,21 @@ pub fn is_available() -> bool {
     true
 }
 
+fn build_ring(recv_buffer_len: u32) -> std::io::Result<io_uring::IoUring> {
+    let sq_entries = recv_buffer_len >> 1;
+    match io_uring::IoUring::builder()
+        .setup_cqsize(recv_buffer_len)
+        .setup_coop_taskrun()
+        .build(sq_entries)
+    {
+        Ok(ring) => Ok(ring),
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => io_uring::IoUring::builder()
+            .setup_cqsize(recv_buffer_len)
+            .build(sq_entries),
+        Err(err) => Err(err),
+    }
+}
+
 pub struct IoUringLoop {
     socket: crate::net::DualStackLocalSocket,
     recv_buffer_len: u16,
@@ -543,10 +549,7 @@ impl IoUringLoop {
         let socket = self.socket;
         let recv_buffer_len = self.recv_buffer_len as u32;
 
-        let mut ring =
-            io_uring::IoUring::<io_uring::squeue::Entry, io_uring::cqueue::Entry>::builder()
-                .setup_cqsize(recv_buffer_len)
-                .build(recv_buffer_len >> 1)?;
+        let mut ring = build_ring(recv_buffer_len)?;
 
         let mut pending_sends_event = pending_sends.1;
         let pending_sends = pending_sends.0;
@@ -701,55 +704,64 @@ impl IoUringLoop {
                                         loop_ctx.enqueue_send(pending);
                                     }
                                 }
-                                IORING_OP_SEND_ZC => {
-                                    let flags = cqe.flags();
+                                IORING_OP_SEND => {
+                                    let ret = cqe.result();
 
-                                    if flags & flags::IORING_CQE_F_NOTIF == 0 {
-                                        let ret = cqe.result();
+                                    let Some(send) =
+                                        loop_ctx.pop_send((ud & 0x00ffffffffffffff) as usize)
+                                    else {
+                                        tracing::error!(
+                                            "could not find associated metrics data for send completion"
+                                        );
+                                        continue;
+                                    };
 
-                                        let Some(zs) = loop_ctx.get_send((ud & 0x00ffffffffffffff) as usize) else {
-                                            tracing::error!("could not find associated metrics data for send completion");
-                                            continue;
-                                        };
+                                    let asn_info = send.asn_info.as_ref().into();
+                                    let locality = &*send.cluster;
 
-                                        let asn_info = zs.asn_info.as_ref().into();
-                                        let locality = &*zs.cluster;
-
-                                        if ret < 0 {
-                                            let error = std::io::Error::from_raw_os_error(-ret);
-                                            metrics::errors_total(send_dir, metrics::io_error_kind(&error), &asn_info).inc();
-                                            metrics::packets_dropped_total(
-                                                send_dir,
-                                                metrics::DropReason::SocketError,
-                                                "",
-                                                locality,
-                                            )
-                                            .inc();
-                                            crate::net::metrics::observe_dropped_packet(
-                                                send_dir,
-                                                locality,
-                                                zs.data.len(),
-                                                metrics::DropReason::SocketError,
-                                            );
-                                        } else if ret as usize != zs.data.len() {
-                                            metrics::packets_total(send_dir, &asn_info, locality).inc();
-                                            crate::net::metrics::observe_forwarded_packet(send_dir, locality, ret as usize);
-                                            metrics::errors_total(
-                                                send_dir,
-                                                "sent bytes != packet length",
-                                                &asn_info,
-                                            )
-                                            .inc();
-                                        } else {
-                                            metrics::packets_total(send_dir, &asn_info, locality).inc();
-                                            metrics::bytes_total(send_dir, &asn_info, locality)
-                                                .inc_by(ret as u64);
-                                            crate::net::metrics::observe_forwarded_packet(send_dir, locality, ret as usize);
-                                        }
-                                    }
-
-                                    if flags & flags::IORING_CQE_F_MORE == 0 && loop_ctx.pop_send((ud & 0x00ffffffffffffff) as usize).is_none() {
-                                        tracing::error!("could not find associated data for send completion notification");
+                                    if ret < 0 {
+                                        let error = std::io::Error::from_raw_os_error(-ret);
+                                        metrics::errors_total(
+                                            send_dir,
+                                            metrics::io_error_kind(&error),
+                                            &asn_info,
+                                        )
+                                        .inc();
+                                        metrics::packets_dropped_total(
+                                            send_dir,
+                                            metrics::DropReason::SocketError,
+                                            "",
+                                            locality,
+                                        )
+                                        .inc();
+                                        crate::net::metrics::observe_dropped_packet(
+                                            send_dir,
+                                            locality,
+                                            send.data.len(),
+                                            metrics::DropReason::SocketError,
+                                        );
+                                    } else if ret as usize != send.data.len() {
+                                        metrics::packets_total(send_dir, &asn_info, locality).inc();
+                                        crate::net::metrics::observe_forwarded_packet(
+                                            send_dir,
+                                            locality,
+                                            ret as usize,
+                                        );
+                                        metrics::errors_total(
+                                            send_dir,
+                                            "sent bytes != packet length",
+                                            &asn_info,
+                                        )
+                                        .inc();
+                                    } else {
+                                        metrics::packets_total(send_dir, &asn_info, locality).inc();
+                                        metrics::bytes_total(send_dir, &asn_info, locality)
+                                            .inc_by(ret as u64);
+                                        crate::net::metrics::observe_forwarded_packet(
+                                            send_dir,
+                                            locality,
+                                            ret as usize,
+                                        );
                                     }
                                 }
                                 _ => unreachable!(),
@@ -865,5 +877,57 @@ mod test {
 
             sq.sync();
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::undocumented_unsafe_blocks)]
+    fn send_completes_in_single_cqe_with_coop_taskrun() {
+        let sender = crate::net::DualStackLocalSocket::bind_local(0).unwrap();
+        let receiver = std::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0)).unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let dest = receiver.local_addr().unwrap();
+
+        let payload = b"hello io_uring send";
+        let mut pending = PendingSend::new(SendPacket {
+            destination: dest,
+            data: bytes::Bytes::from_static(payload),
+            asn_info: None,
+            cluster: std::sync::Arc::from(""),
+        });
+        let addr_len = pending.set_destination();
+
+        let mut ring = build_ring(4).unwrap();
+        let (submitter, mut sq, mut cq) = ring.split();
+
+        let sqe = io_uring::opcode::Send::new(
+            sender.raw_fd(),
+            pending.inner.data.as_ptr(),
+            pending.inner.data.len() as _,
+        )
+        .dest_addr(pending.addr.as_ptr().cast())
+        .dest_addr_len(addr_len)
+        .build()
+        .user_data(1);
+
+        unsafe {
+            sq.push(&sqe).unwrap();
+        }
+        sq.sync();
+
+        submitter.submit_and_wait(1).unwrap();
+        cq.sync();
+
+        let cqe = cq.next().expect("expected send completion");
+        assert_eq!(cqe.user_data(), 1);
+        assert_eq!(cqe.result(), payload.len() as i32);
+        assert_eq!(cqe.flags() & flags::IORING_CQE_F_MORE, 0);
+        assert!(cq.next().is_none());
+
+        let mut buf = [0u8; 64];
+        let (n, _) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], payload);
     }
 }
