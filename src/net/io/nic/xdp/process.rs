@@ -412,7 +412,7 @@ struct ClientInfo {
 struct PortMapper {
     /// Maps a client endpoint to the port used as the source port for sending
     /// to the server endpoint `Self` is associated with
-    client_to_port: Arc<parking_lot::Mutex<std::collections::HashMap<SocketAddr, ClientInfo>>>,
+    client_to_port: Arc<parking_lot::RwLock<std::collections::HashMap<SocketAddr, ClientInfo>>>,
     port_to_client: Arc<parking_lot::RwLock<PortMap>>,
     /// The cluster the server endpoint this maps to belongs to, as routing
     /// reported it when the first session to that endpoint was created. Held here
@@ -438,7 +438,12 @@ impl PortMapper {
         client_addr: SocketAddr,
         asn: Option<&IpNetEntry>,
     ) -> Option<NetworkU16> {
-        match self.client_to_port.lock().entry(client_addr) {
+        if let Some(client) = self.client_to_port.read().get(&client_addr) {
+            client.quality.record_arrival();
+            return Some(client.port);
+        }
+
+        match self.client_to_port.write().entry(client_addr) {
             Entry::Occupied(entry) => {
                 let client = entry.get();
                 client.quality.record_arrival();
@@ -477,7 +482,7 @@ impl PortMapper {
 
 impl Drop for PortMapper {
     fn drop(&mut self) {
-        let lock = self.client_to_port.lock();
+        let lock = self.client_to_port.read();
 
         let now = Instant::now();
 
@@ -531,15 +536,19 @@ impl SessionState {
         asn: Option<&IpNetEntry>,
         cluster: &str,
     ) -> NetworkU16 {
-        let port = match self.sessions.entry(server_addr) {
-            crate::collections::ttl::Entry::Occupied(entry) => {
-                entry.get().get_or_alloc(client_addr, asn)
-            }
-            crate::collections::ttl::Entry::Vacant(entry) => {
-                let pm = PortMapper::new(cluster);
-                let port = pm.get_or_alloc(client_addr, asn);
-                entry.insert(pm);
-                port
+        let port = if let Some(pm) = self.sessions.get(&server_addr) {
+            pm.get_or_alloc(client_addr, asn)
+        } else {
+            match self.sessions.entry(server_addr) {
+                crate::collections::ttl::Entry::Occupied(entry) => {
+                    entry.get().get_or_alloc(client_addr, asn)
+                }
+                crate::collections::ttl::Entry::Vacant(entry) => {
+                    let pm = PortMapper::new(cluster);
+                    let port = pm.get_or_alloc(client_addr, asn);
+                    entry.insert(pm);
+                    port
+                }
             }
         };
 
@@ -1208,5 +1217,59 @@ mod test {
         }
 
         assert_eq!(wrapper.as_slice(), payload);
+    }
+
+    #[tokio::test]
+    async fn session_state_concurrent_get_or_create_and_lookup() {
+        let sessions = Arc::new(SessionState::default());
+        let servers: Vec<SocketAddr> = (0..4u8)
+            .map(|s| (std::net::Ipv4Addr::new(5, 1, 0, s + 1), 17777).into())
+            .collect();
+        let clients: Vec<SocketAddr> = (0..32u16)
+            .map(|c| (std::net::Ipv4Addr::new(6, 0, 0, (c + 1) as u8), 40000 + c).into())
+            .collect();
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let results: Vec<Vec<NetworkU16>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let sessions = sessions.clone();
+                let servers = &servers;
+                let clients = &clients;
+                let barrier = barrier.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    let mut ports = Vec::with_capacity(servers.len() * clients.len());
+                    for &srv in servers {
+                        for &cli in clients {
+                            let port = sessions.get_or_create(cli, srv, None, "cluster-a");
+                            let (looked_up, cluster) = sessions
+                                .lookup_client(srv, port)
+                                .expect("allocated session should be visible immediately");
+                            assert_eq!(looked_up, cli);
+                            assert_eq!(&*cluster, "cluster-a");
+                            ports.push(port);
+                        }
+                    }
+                    ports
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let expected = &results[0];
+        for thread_ports in &results[1..] {
+            assert_eq!(thread_ports, expected);
+        }
+
+        // Each server allocated exactly one unique port per client with no duplicates.
+        for (s_idx, _) in servers.iter().enumerate() {
+            let start = s_idx * clients.len();
+            let unique: std::collections::HashSet<u16> = expected[start..start + clients.len()]
+                .iter()
+                .map(|p| p.host())
+                .collect();
+            assert_eq!(unique.len(), clients.len());
+        }
     }
 }
